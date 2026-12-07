@@ -134,4 +134,51 @@ class Tests(unittest.TestCase):
         with patch('asistente.messagebox.askyesno',return_value=True):a.confirm_batch_saved()
         self.assertEqual(a.get('001')['line'],'NO USAR O DESCONTINUADOS');self.assertEqual(a.get('001')['target'],'');self.assertIsNone(a.get('001')['qty']);self.assertEqual(a.get('002')['qty'],8);self.assertEqual(a.get('002')['line'],'GENERAL')
 
+    def test_zero_authorization_policy(self):
+        from asistente import inventory_allowed, count_records
+        def row(name,qty,ok=0,line='GENERAL'):
+            return dict(name=name,line=line,qty=qty,zero_ok=ok)
+        d={'001':row('NO USAR',0),'002':row('FILTRO',5),'003':row('NO SAR ESTA CLAVE',0,1),'004':row('NO (USAR CLAVE)',2,1),'005':row('ACTIVO',0,1),'006':row('FILTRO',None),'007':row('ACTIVO',0,0,'NO USAR O DESCONTINUADOS')}
+        self.assertEqual([k for k,r in d.items() if inventory_allowed(r)],['002'])
+        self.assertEqual([k for k,r in d.items() if inventory_allowed(r,True)],['003'])
+        m={'Clave':0,'Cantidad':1}
+        self.assertEqual(count_records([['001','0'],['007','0']],m,d.get,True),({'001':0,'007':0},[]))
+        for bad in [[['001','1']],[['002','0']],[['missing','0']],[['001','0'],['001','0']],[['001','']],[['001','-1']]]:
+            self.assertTrue(count_records(bad,m,d.get,True)[1])
+        self.assertTrue(count_records([['001','0']],m,d.get)[1])
+        self.assertEqual(count_records([['002','0'],['006','']],m,d.get),({'002':0},[]))
+    def test_special_import_atomic_and_isolated(self):
+        from asistente import Assistant
+        from unittest.mock import MagicMock,patch
+        a=Assistant.__new__(Assistant);a.db=sqlite3.connect(':memory:');a.db.row_factory=sqlite3.Row
+        a.db.executescript("CREATE TABLE catalog(key TEXT PRIMARY KEY,name TEXT,line TEXT,qty INTEGER,inv TEXT,zero_ok INTEGER); INSERT INTO catalog VALUES('001','NO USAR','GENERAL',NULL,'',0),('002','FILTRO','GENERAL',8,'',0),('003','NO SAR ESTA CLAVE','GENERAL',NULL,'',0);")
+        a.blocked=MagicMock(return_value=False);a.approve_zeros=MagicMock(return_value=True);a.activate_zero_mode=MagicMock();a.log=MagicMock();a.mapping=MagicMock(return_value=([['001','0'],['002','0']],{'Clave':0,'Cantidad':1}))
+        with patch('asistente.messagebox.showerror') as e:a.import_counts(True);e.assert_called_once()
+        self.assertIsNone(a.get('001')['qty']);self.assertEqual(a.get('002')['qty'],8);a.approve_zeros.assert_not_called()
+        a.mapping.return_value=([['001','0'],['003','0']],{'Clave':0,'Cantidad':1})
+        a.approve_zeros.return_value=False;a.import_counts(True);self.assertIsNone(a.get('001')['qty'])
+        a.approve_zeros.return_value=True;a.import_counts(True)
+        self.assertEqual((a.get('001')['qty'],a.get('001')['zero_ok']),(0,1));self.assertEqual(a.get('002')['qty'],8);a.activate_zero_mode.assert_called_once_with(['001','003'])
+    def test_special_remote_revalidation(self):
+        from asistente import Assistant
+        from unittest.mock import MagicMock,patch
+        for invalid in (False,True):
+            a=Assistant.__new__(Assistant);a.kind='inv';a.inventory_special=True;a.review_each=False;a.after_key=['enter'];a.after_qty=['enter'];a.job=[dict(key='001',name='NO USAR',line='GENERAL',qty=0,zero_ok=1,inv='')];a.get=MagicMock(return_value=dict(a.job[0],zero_ok=0 if invalid else 1));a.remote_window=MagicMock(return_value=123)
+            for attr in ('check_remote','send_text','keys_send','log','refresh','status','db','root'):setattr(a,attr,MagicMock())
+            with patch('asistente.messagebox.showinfo'):a.run_remote()
+            self.assertEqual([c.args[0] for c in a.send_text.call_args_list],[] if invalid else ['001','0'])
+            self.assertEqual([c.args[0] for c in a.keys_send.call_args_list],[] if invalid else [['enter'],['enter']])
+    def test_special_export_isolated(self):
+        from asistente import Assistant
+        from unittest.mock import MagicMock,patch
+        a=Assistant.__new__(Assistant);a.db=sqlite3.connect(':memory:');a.db.row_factory=sqlite3.Row
+        a.db.executescript("CREATE TABLE catalog(key TEXT,name TEXT,line TEXT,qty INTEGER,zero_ok INTEGER); INSERT INTO catalog VALUES('001','NO USAR','GENERAL',0,1),('002','ACTIVO','GENERAL',8,0),('003','NO USAR','GENERAL',0,1),('004','NO USAR','GENERAL',0,0),('005','ACTIVO','GENERAL',NULL,0);")
+        a.blocked=MagicMock(return_value=False);a.keys=MagicMock(return_value=['001']);a.zero_mode=MagicMock();a.status=MagicMock()
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/'test.txt'
+            for special,expected in [(True,'Clave\tCantidad\n001\t0\n'),(False,'Clave\tCantidad\n002\t8\n')]:
+                a.zero_mode.get.return_value=special
+                with patch('asistente.filedialog.asksaveasfilename',return_value=str(f)):a.export('inv')
+                self.assertEqual(f.read_text(encoding='utf-8-sig'),expected)
+
 if __name__=='__main__':unittest.main()

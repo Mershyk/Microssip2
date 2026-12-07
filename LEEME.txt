@@ -1,14 +1,14 @@
-MICROSIP ASSISTANT V2.2 — Windows / Escritorio Remoto
+MICROSIP ASSISTANT V2.3 — Windows / Escritorio Remoto
 ==================================================
 Proyecto del instalador, NO contiene el Setup.exe compilado. Compila mediante
 GitHub Actions (GENERAR_INSTALADOR.txt); no necesitas Python en tu PC.
 No se conecta a Firebird ni instala nada en el servidor. No subir catálogos
 reales ni conteos a GitHub. Los ejemplos incluidos son ficticios.
 
-ACTUALIZACIÓN DESDE V1, V1.1 O V2
+ACTUALIZACIÓN DESDE V1, V1.1 O V2.x
 Cierra la aplicación antes de instalar. Conserva el mismo AppId y carpeta:
 %LOCALAPPDATA%\MicrosipAssistant\inventario.sqlite3
-Copia esa carpeta como respaldo. V2.2 crea también un respaldo automático
+Copia esa carpeta como respaldo. V2.3 crea también un respaldo automático
 antes de migrar una base existente por primera vez. Conserva catálogo,
 conteos, propuestas, historial y reglas. No es necesario reinstalar V1.1.
 
@@ -24,7 +24,8 @@ INVENTARIO PARCIAL
 Importar conteos: TXT UTF-8 tabulado Clave y Cantidad (comando /inventario).
 Vacío = pendiente; 0 = conteo confirmado. No se genera cero por omisión.
 Importar reemplaza solo los conteos locales de las claves incluidas.
-NO USAR o DESCONTINUADOS se excluyen siempre de los conteos enviados/exportados.
+NO USAR o DESCONTINUADOS se excluyen del inventario normal. Existe un modo
+separado de bajas a cero con autorización explícita (ver V2.3 al final).
 Antes de enviar, abre un inventario de prueba SIN GUARDAR y confirma fecha y
 almacén. Usa las filas seleccionadas o, si no hay selección, las visibles.
 Configuración inicial: clave, Enter, cantidad, Enter; pausa 1.5 segundos.
@@ -49,7 +50,7 @@ inexistentes, duplicados, líneas inválidas y destinos no permitidos. Importaci
 atómica: si hay un error, no aplica ninguna propuesta. No cambia la línea actual.
 NO USAR: importa primero su catálogo específico, después sus propuestas.
 Los artículos NO USAR solo se pueden reclasificar a NO USAR O DESCONTINUADOS;
-continúan bloqueados en inventario aunque se vean en el catálogo.
+continúan bloqueados en inventario normal aunque se vean en el catálogo.
 Las reglas por nombre son sugerencias; no reemplazan propuestas ya asignadas.
 Reclasificar en RDP prepara una cola. Buscar clave en 6 s teclea la clave y
 una secuencia configurable (Enter tres veces por defecto; los ajustes anteriores se conservan).
@@ -133,3 +134,33 @@ verifica y descarta la edición remota antes de reasignar su propuesta.
 La V2.2 reconoce también NO (USAR CLAVE) y NO SAR ESTA CLAVE. No toca
 las cantidades durante la reclasificación y conserva los inventarios parciales.
 No subir catálogos reales a GitHub. No hay EXE compilado en este ZIP.
+
+V2.3 — BAJAS NO USAR A CERO
+No elimina artículos ni modifica sus líneas. La cantidad es la existencia
+física total, no una cantidad a restar. Confirma que no hay piezas físicas
+o que la baja está autorizada por la empresa antes de preparar el ajuste.
+1. Abre Inventario físico > Importar bajas a cero (no Importar conteos).
+2. Carga TXT tabulado con encabezados Clave y Cantidad; mapea las columnas.
+   Solo claves existentes con nombre o línea NO USAR/descontinuado y cantidad
+   exactamente 0. Rechaza positivos, vacíos, duplicados y claves desconocidas.
+   Si hay cualquier error, no aplica ninguna fila.
+3. Confirma la autorización. La lista cambia a Solo bajas NO USAR autorizadas
+   y selecciona las claves importadas. También puedes desmarcar Ocultar NO USAR
+   y seleccionar claves manualmente, con Autorizar ceros seleccionados.
+4. Comprueba que están seleccionadas solo las claves deseadas. No incluyas
+   claves duplicadas en el Microsip real: la base local no puede detectarlas
+   si solo tiene un registro por clave. No mezcles inventario normal y bajas.
+5. Abre un inventario parcial nuevo en Microsip. Comprueba almacén y fecha.
+   Enviar a Microsip (RDP), Enter/Enter, primera tanda 1, revisa el resultado.
+   Luego prueba con varias y 0 = todos los pendientes seleccionados.
+6. Revisa todas las filas y solo guarda manualmente cuando sea correcto.
+   Nunca se guarda automáticamente un inventario físico.
+Las bajas autorizadas se conservan localmente y se excluyen del envío y
+exportación normales. En modo bajas, exportar incluye solo las bajas
+autorizadas seleccionadas, no otros conteos. Quitar conteo revoca autorización.
+Reimportar datos de un artículo con cambios de nombre/línea revoca la autorización
+y deja su baja sin contar. No uses Nuevo conteo local si quieres conservar
+los conteos anteriores: esa acción borra todos los conteos locales.
+La V2.3 conserva la clasificación automática vigilada y sus estados V2.2.
+Se añade una columna de autorización a SQLite; se crea respaldo antes de migrar.
+No hay verificación visual de errores RDP ni instalador compilado en este ZIP.

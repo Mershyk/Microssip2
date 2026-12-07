@@ -1,7 +1,7 @@
 [Setup]
 AppId=MicrosipAssistantV1
 AppName=Microsip Assistant
-AppVersion=2.2.0
+AppVersion=2.3.0
 DefaultDirName={localappdata}\Programs\Microsip Assistant
 DefaultGroupName=Microsip Assistant
 PrivilegesRequired=lowest
@@ -23,6 +23,7 @@ Source: "dist\MicrosipAssistant\*"; DestDir: "{app}"; Flags: ignoreversion recur
 Source: "LEEME.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "catalogo_ejemplo.txt"; DestDir: "{app}\Ejemplos"; Flags: ignoreversion
 Source: "conteos_ejemplo.txt"; DestDir: "{app}\Ejemplos"; Flags: ignoreversion
+Source: "bajas_ejemplo.txt"; DestDir: "{app}\Ejemplos"; Flags: ignoreversion
 Source: "clasificar_ejemplo.txt"; DestDir: "{app}\Ejemplos"; Flags: ignoreversion
 [Icons]
 Name: "{group}\Microsip Assistant"; Filename: "{app}\MicrosipAssistant.exe"

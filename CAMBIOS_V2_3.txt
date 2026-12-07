@@ -1,0 +1,7 @@
+V2.3 — Bajas NO USAR a cero
+- Importación específica con autorización y validación atómica.
+- Modo separado para enviar/exportar solo bajas seleccionadas.
+- Los conteos normales siguen bloqueando NO USAR; nunca se admiten positivos.
+- Respaldo y migración de SQLite, sin borrar catálogo, conteos ni propuestas.
+- Conserva clasificación automática vigilada de V2.2.
+- Ejemplos ficticios únicamente.

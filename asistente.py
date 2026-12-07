@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Microsip Assistant V2.2 - local data and monitored RDP batches."""
+"""Microsip Assistant V2.3 - local data and monitored RDP batches."""
 import csv, ctypes, io, os, re, sqlite3, sys, time, unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +21,35 @@ def quantity(s):
     s=str(s).strip()
     if not re.fullmatch(r'\d+',s): raise ValueError('Usa una cantidad entera de 0 o más.')
     return int(s)
+def inventory_allowed(r, special=False):
+    """Separate authorized discontinued zeros from ordinary counts."""
+    if not r or r['qty'] is None or not isinstance(r['qty'], int) or r['qty'] < 0:
+        return False
+    bad=excluded(r['name'],r['line'])
+    if special:
+        return bad and r['qty']==0 and r['zero_ok']==1
+    return not bad and not r['zero_ok']
+
+def count_records(rows,m,get,special=False):
+    records={};errors=[];seen=set()
+    for i,row in enumerate(rows,1):
+        try:
+            key=row[m['Clave']].strip(); raw=row[m['Cantidad']].strip()
+            if not key:raise ValueError('clave vacía')
+            if key in seen:raise ValueError('clave duplicada: '+key)
+            seen.add(key)
+            if not raw:
+                if special:raise ValueError('cantidad vacía: '+key)
+                continue
+            r=get(key)
+            if not r:raise ValueError('clave desconocida: '+key)
+            q=quantity(raw);bad=excluded(r['name'],r['line'])
+            if special and (not bad or q!=0):raise ValueError('solo NO USAR con cantidad 0: '+key)
+            if not special and bad:raise ValueError('NO USAR: usa Importar bajas a cero: '+key)
+            records[key]=q
+        except (ValueError,IndexError) as e:errors.append(f'Fila {i}: {e}')
+    return records,errors
+
 def decode_file(p):
     raw=Path(p).read_bytes()
     encs=['utf-16'] if raw.startswith((b'\xff\xfe',b'\xfe\xff')) else ['utf-8-sig','cp1252','latin1']
@@ -135,23 +164,25 @@ def native_arrow(key, user32=None, hold=0.08):
 
 class Assistant:
     def __init__(self, root):
-        self.root=root; root.title('Microsip Assistant | V2.2'); root.geometry('1160x730'); root.minsize(900,600)
+        self.root=root; root.title('Microsip Assistant | V2.3'); root.geometry('1160x730'); root.minsize(900,600)
         existed=DB.exists()
         self.db=sqlite3.connect(DB); self.db.row_factory=sqlite3.Row
         if existed:
             has_settings=self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone()
             migrated=has_settings and self.db.execute("SELECT 1 FROM settings WHERE k='v2_migration'").fetchone()
-            if not (has_settings and self.db.execute("SELECT 1 FROM settings WHERE k='v22_migration'").fetchone()):
-                backup=APP / ('respaldo_antes_V2_2_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.sqlite3')
+            if not (has_settings and self.db.execute("SELECT 1 FROM settings WHERE k='v23_migration'").fetchone()):
+                backup=APP / ('respaldo_antes_V2_3_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.sqlite3')
                 with sqlite3.connect(backup) as dest: self.db.backup(dest)
         self.db.executescript('''CREATE TABLE IF NOT EXISTS catalog(key TEXT PRIMARY KEY,name TEXT NOT NULL DEFAULT '',line TEXT NOT NULL DEFAULT '',qty INTEGER, target TEXT NOT NULL DEFAULT '',inv TEXT NOT NULL DEFAULT '',cls TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY,ts TEXT DEFAULT (datetime('now','localtime')),action TEXT,key TEXT,detail TEXT); CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY,word TEXT,line TEXT); CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);''')
         if not self.db.execute("SELECT 1 FROM settings WHERE k='rules_init'").fetchone():
             self.db.executemany('INSERT INTO rules(word,line) VALUES(?,?)',RULES); self.db.execute("INSERT INTO settings VALUES('rules_init','1')"); self.db.commit()
         self.db.execute('CREATE TABLE IF NOT EXISTS lines(name TEXT PRIMARY KEY)')
-        self.db.execute("INSERT OR IGNORE INTO settings VALUES('v2_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v22_migration','1')"); self.db.commit()
+        if 'zero_ok' not in {r['name'] for r in self.db.execute('PRAGMA table_info(catalog)')}:
+            self.db.execute('ALTER TABLE catalog ADD COLUMN zero_ok INTEGER NOT NULL DEFAULT 0')
+        self.db.execute("INSERT OR IGNORE INTO settings VALUES('v2_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v22_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v23_migration','1')"); self.db.commit()
         self.busy=False; self.stop=False; self.job=None; self.pending=None; self.only_pending={}
         self.style=ttk.Style(); self.style.theme_use('clam'); self.style.configure('Treeview',rowheight=26); self.style.configure('TButton',padding=5); self.style.configure('Header.TLabel',font=('Segoe UI',19,'bold')); self.style.configure('Hint.TLabel',foreground='#475569')
-        head=ttk.Frame(root,padding=(18,13)); head.pack(fill='x'); ttk.Label(head,text='Microsip Assistant',style='Header.TLabel').pack(side='left'); ttk.Label(head,text='V2.2  •  Inventario parcial  •  RDP vigilado',style='Hint.TLabel').pack(side='right')
+        head=ttk.Frame(root,padding=(18,13)); head.pack(fill='x'); ttk.Label(head,text='Microsip Assistant',style='Header.TLabel').pack(side='left'); ttk.Label(head,text='V2.3  •  Inventario parcial  •  RDP vigilado',style='Hint.TLabel').pack(side='right')
         self.stats=tk.StringVar(); ttk.Label(root,textvariable=self.stats,padding=(18,3)).pack(anchor='w')
         self.tabs=ttk.Notebook(root); self.tabs.pack(fill='both',expand=True,padx=14,pady=8)
         self.frames={}
@@ -192,7 +223,8 @@ class Assistant:
         ttk.Label(f,text='La clave es el identificador. No se eliminan ceros iniciales, guiones ni prefijos.').pack(anchor='w')
     def build_inventory(self):
         f=self.frames['inv']; b=self.bar(f); self.button(b,'Capturar cantidad',self.edit_qty); self.button(b,'Importar conteos',self.import_counts); self.button(b,'Dejar sin contar',self.clear_qty); self.button(b,'Exportar conteos',lambda:self.export('inv')); self.button(b,'Nuevo conteo local',self.reset_counts)
-        b=self.bar(f); self.button(b,'Enviar a Microsip (RDP)',self.send_inventory); self.button(b,'Marcar pendientes de envío',lambda:self.reset_status('inv')); self.search('inv',f)
+        b=self.bar(f); self.button(b,'Enviar a Microsip (RDP)',self.send_inventory); self.button(b,'Marcar pendientes de envío',lambda:self.reset_status('inv')); self.button(b,'Importar bajas a cero',lambda:self.import_counts(special=True)); self.button(b,'Autorizar ceros seleccionados',self.authorize_zeros); self.search('inv',f)
+        self.zero_mode=tk.BooleanVar(value=False); zb=self.bar(f); self.button(zb,'Seleccionar visibles',lambda:self.trees['inv'].selection_set(self.trees['inv'].get_children())); ttk.Checkbutton(zb,text='Solo bajas NO USAR autorizadas (separadas del inventario normal)',variable=self.zero_mode,command=lambda:self.refresh('inv')).pack(side='left')
         self.tree('inv',f,[('key','Clave',145),('name','Nombre',380),('line','Línea',170),('qty','Conteo físico',105),('state','Envío',150)])
         self.trees['inv'].bind('<Double-1>',lambda _:self.edit_qty()); ttk.Label(f,text='Vacío = no contado. 0 = contado sin existencias. El envío nunca pulsa Guardar.').pack(anchor='w')
     def build_class(self):
@@ -204,7 +236,7 @@ class Assistant:
         f=self.frames['log']; b=self.bar(f); self.button(b,'Actualizar',self.refresh); self.button(b,'Abrir carpeta de datos',lambda:os.startfile(APP) if sys.platform=='win32' else messagebox.showinfo('Datos',str(APP))); self.tree('log',f,[('ts','Fecha y hora',155),('action','Operación',180),('key','Clave',150),('name','Detalle',500)])
     def refresh(self,k=None):
         rows=list(self.db.execute('SELECT * FROM catalog ORDER BY key COLLATE NOCASE'))
-        self.stats.set(f'Catálogo: {len(rows):,}   |   Contados: {sum(r["qty"] is not None and not excluded(r["name"],r["line"]) for r in rows):,}   |   Cambios de línea pendientes: {sum(bool(r["target"]) and r["target"]!=r["line"] for r in rows):,}')
+        self.stats.set(f'Catálogo: {len(rows):,}   |   Contados: {sum(inventory_allowed(r) or inventory_allowed(r,True) for r in rows):,}   |   Cambios de línea pendientes: {sum(bool(r["target"]) and r["target"]!=r["line"] for r in rows):,}')
         for tab in ([k] if k else self.trees):
             t=self.trees[tab]; old=t.selection(); t.delete(*t.get_children())
             if tab=='log':
@@ -214,12 +246,14 @@ class Assistant:
             for r in rows:
                 bad=excluded(r['name'],r['line']); tag='excluded' if bad else ''
                 if q not in norm(' '.join([r['key'],r['name'],r['line'],r['target']])): continue
-                if tab in self.counters and self.counters[tab].get() and bad: continue
+                if tab=='inv' and self.zero_mode.get():
+                    if not inventory_allowed(r,True):continue
+                elif tab in self.counters and self.counters[tab].get() and bad: continue
                 if tab in self.only_pending and self.only_pending[tab].get():
-                    if tab=='inv' and (bad or r['qty'] is None or r['inv']):continue
+                    if tab=='inv' and (not inventory_allowed(r,self.zero_mode.get()) or r['inv']):continue
                     if tab=='cls' and (not r['target'] or r['target']==r['line']):continue
                 if tab=='cat': values=(r['key'],r['name'],r['line'],'NO USAR' if bad else 'Activo')
-                elif tab=='inv': values=(r['key'],r['name'],r['line'],'' if r['qty'] is None else r['qty'],r['inv'] or ('Pendiente' if r['qty'] is not None else 'Sin contar')); tag=tag or ('done' if r['inv'] else '')
+                elif tab=='inv': values=(r['key'],r['name'],r['line'],'' if r['qty'] is None else r['qty'],r['inv'] or ('Baja 0 autorizada' if inventory_allowed(r,True) else ('Bloqueado NO USAR' if bad else ('Pendiente' if r['qty'] is not None else 'Sin contar')))); tag=tag or ('done' if r['inv'] else '')
                 else: values=(r['key'],r['name'],r['line'],r['target'],r['cls'] or ('Propuesto' if r['target'] else 'Sin propuesta')); tag=tag or ('done' if r['cls']=='Confirmado manual' else '')
                 t.insert('','end',iid=r['key'],values=values,tags=(tag,))
             keep=[x for x in old if t.exists(x)]
@@ -238,7 +272,7 @@ class Assistant:
         if name is None:return
         line=simpledialog.askstring('Artículo','Línea actual:',initialvalue=existing['line'] if existing else '')
         if line is None:return
-        self.db.execute('INSERT INTO catalog(key,name,line) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET name=excluded.name,line=excluded.line',(key,name,line)); self.log('Editar catálogo',key,name); self.refresh()
+        self.db.execute('INSERT INTO catalog(key,name,line) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET qty=CASE WHEN catalog.zero_ok=1 AND (catalog.name!=excluded.name OR catalog.line!=excluded.line) THEN NULL ELSE catalog.qty END,inv=CASE WHEN catalog.zero_ok=1 AND (catalog.name!=excluded.name OR catalog.line!=excluded.line) THEN '' ELSE catalog.inv END,zero_ok=CASE WHEN catalog.name=excluded.name AND catalog.line=excluded.line THEN catalog.zero_ok ELSE 0 END,name=excluded.name,line=excluded.line',(key,name,line)); self.log('Editar catálogo',key,name); self.refresh()
     def mapping(self,kind):
         path=filedialog.askopenfilename(filetypes=[('Archivos de texto','*.csv *.txt *.tsv'),('Todos','*.*')]);
         if not path:return None
@@ -313,24 +347,34 @@ class Assistant:
         if duplicates:messagebox.showerror('Claves duplicadas','No se importó nada. Corrige duplicados: '+', '.join(duplicates[:15]));return
         if not messagebox.askyesno('Confirmar importación',f'{len(records)} claves válidas; {bad} filas omitidas. Se actualizarán nombres/líneas seleccionados sin borrar conteos. ¿Continuar?'):return
         for key,(name,line) in records.items():
-            old=self.get(key); self.db.execute('INSERT INTO catalog(key,name,line) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET name=excluded.name,line=excluded.line',(key,name if name is not None else (old['name'] if old else ''),line if line is not None else (old['line'] if old else '')))
+            old=self.get(key); self.db.execute('INSERT INTO catalog(key,name,line) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET qty=CASE WHEN catalog.zero_ok=1 AND (catalog.name!=excluded.name OR catalog.line!=excluded.line) THEN NULL ELSE catalog.qty END,inv=CASE WHEN catalog.zero_ok=1 AND (catalog.name!=excluded.name OR catalog.line!=excluded.line) THEN '' ELSE catalog.inv END,zero_ok=CASE WHEN catalog.name=excluded.name AND catalog.line=excluded.line THEN catalog.zero_ok ELSE 0 END,name=excluded.name,line=excluded.line',(key,name if name is not None else (old['name'] if old else ''),line if line is not None else (old['line'] if old else '')))
         self.log('Importar catálogo',detail=f'{len(records)} registros; {bad} omitidos');self.refresh()
-    def import_counts(self):
+    def approve_zeros(self, keys):
+        sample='\n'.join(keys[:8])
+        return messagebox.askyesno('Autorizar bajas NO USAR a cero',
+            f'{len(keys)} claves NO USAR se prepararán con cantidad 0, solo localmente.\n{sample}\n\nConfirma ausencia física o autorización de baja y que las claves son inequívocas. No se modifican los demás artículos. ¿Autorizar?',default='no')
+    def activate_zero_mode(self, keys):
+        self.filters['inv'].set('');self.counters['inv'].set(False);self.only_pending['inv'].set(False);self.zero_mode.set(True);self.refresh();self.trees['inv'].selection_set([k for k in keys if self.trees['inv'].exists(k)])
+    def import_counts(self,special=False):
         if self.blocked():return
-        data=self.mapping('inv');
+        data=self.mapping('inv')
         if not data:return
-        rows,m=data; rec={}; errors=[]
-        for i,row in enumerate(rows,1):
-            try:
-                key=row[m['Clave']].strip(); raw=row[m['Cantidad']].strip(); r=self.get(key)
-                if not raw:continue
-                if not r or excluded(r['name'],r['line']):raise ValueError('clave desconocida o NO USAR')
-                if key in rec:raise ValueError('duplicado')
-                rec[key]=quantity(raw)
-            except (ValueError,IndexError) as e:errors.append(f'Fila {i}: {e}')
-        if errors:messagebox.showerror('Conteos no importados','Corrige los errores:\n'+'\n'.join(errors[:12]));return
-        if not messagebox.askyesno('Importar conteos',f'Se reemplazarán {len(rec)} conteos locales. ¿Continuar?'):return
-        self.db.executemany("UPDATE catalog SET qty=?,inv='' WHERE key=?",[(q,k) for k,q in rec.items()]);self.log('Importar conteos',detail=str(len(rec)));self.refresh()
+        rows,m=data;rec,errors=count_records(rows,m,self.get,special)
+        if errors:messagebox.showerror('Conteos no importados','No se importó nada. Corrige los errores:\n'+'\n'.join(errors[:12]));return
+        if not rec:messagebox.showinfo('Conteos','No hay cantidades para importar.');return
+        if special:
+            if not self.approve_zeros(list(rec)):return
+        elif not messagebox.askyesno('Importar conteos',f'Se reemplazarán {len(rec)} conteos locales. ¿Continuar?'):return
+        self.db.executemany("UPDATE catalog SET qty=?,inv='',zero_ok=? WHERE key=?",[(q,int(special),k) for k,q in rec.items()]);self.log('Autorizar bajas a cero' if special else 'Importar conteos',detail=str(len(rec)))
+        if special:self.activate_zero_mode(list(rec))
+        else:self.zero_mode.set(False);self.refresh()
+    def authorize_zeros(self):
+        if self.blocked():return
+        keys=self.keys('inv')
+        if not keys or any(not (r:=self.get(k)) or not excluded(r['name'],r['line']) for k in keys):
+            messagebox.showwarning('Bajas a cero','Selecciona explícitamente solo artículos NO USAR. Desmarca Ocultar NO USAR si es necesario.');return
+        if not self.approve_zeros(keys):return
+        self.db.executemany("UPDATE catalog SET qty=0,inv='',zero_ok=1 WHERE key=?",[(k,) for k in keys]);self.log('Autorizar bajas a cero (selección)',detail=str(len(keys)));self.activate_zero_mode(keys)
     def edit_qty(self):
         if self.blocked():return
         keys=self.keys('inv');
@@ -341,16 +385,16 @@ class Assistant:
         if raw is None:return
         try:q=quantity(raw)
         except ValueError as e:messagebox.showerror('Cantidad',str(e));return
-        self.db.execute("UPDATE catalog SET qty=?,inv='' WHERE key=?",(q,r['key']));self.log('Conteo local',r['key'],str(q));self.refresh()
+        self.db.execute("UPDATE catalog SET qty=?,inv='',zero_ok=0 WHERE key=?",(q,r['key']));self.log('Conteo local',r['key'],str(q));self.refresh()
     def clear_qty(self):
         if self.blocked():return
         ks=self.keys('inv');
         if ks and messagebox.askyesno('Quitar conteo',f'¿Dejar {len(ks)} artículos sin contar?'):
-            self.db.executemany("UPDATE catalog SET qty=NULL,inv='' WHERE key=?",[(k,) for k in ks]);self.log('Quitar conteos',detail=str(len(ks)));self.refresh()
+            self.db.executemany("UPDATE catalog SET qty=NULL,inv='',zero_ok=0 WHERE key=?",[(k,) for k in ks]);self.log('Quitar conteos',detail=str(len(ks)));self.refresh()
     def reset_counts(self):
         if self.blocked():return
         if messagebox.askyesno('Nuevo conteo','Esto borra TODOS los conteos locales. Exporta primero si quieres conservarlos. No afecta Microsip. ¿Continuar?'):
-            self.db.execute("UPDATE catalog SET qty=NULL,inv=''");self.log('Nuevo conteo');self.refresh()
+            self.db.execute("UPDATE catalog SET qty=NULL,inv='',zero_ok=0");self.log('Nuevo conteo');self.refresh()
     def reset_status(self,k):
         if self.blocked():return
         ks=self.keys(k)
@@ -394,6 +438,10 @@ class Assistant:
             if target and norm(target)!=norm(r['line']):self.db.execute("UPDATE catalog SET target=?,cls='' WHERE key=?",(target,key));n+=1
         self.log('Sugerencias locales',detail=str(n));self.refresh();messagebox.showinfo('Sugerencias',f'{n} propuestas nuevas. Revísalas antes de enviar; las reglas iniciales son ejemplos.')
     def export(self,k):
+        if self.blocked():return
+        special=k=='inv' and self.zero_mode.get()
+        selected=set(self.keys('inv')) if special else set()
+        if special and not selected:messagebox.showwarning('Exportar bajas','Selecciona las bajas autorizadas a exportar.');return
         p=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv'),('TXT tabulado','*.txt')]);
         if not p:return
         try:
@@ -401,7 +449,7 @@ class Assistant:
                 w=csv.writer(f,delimiter='\t' if p.lower().endswith('.txt') else ',');w.writerow({'cat':['Clave','Nombre','Línea'],'inv':['Clave','Cantidad'],'cls':['Clave','Nombre','Línea actual','Línea destino']}[k]);
                 for r in self.db.execute('SELECT * FROM catalog ORDER BY key'):
                     if k=='cat':w.writerow([r['key'],r['name'],r['line']])
-                    elif k=='inv' and r['qty'] is not None and not excluded(r['name'],r['line']):w.writerow([r['key'],r['qty']])
+                    elif k=='inv' and inventory_allowed(r,special) and (not special or r['key'] in selected):w.writerow([r['key'],r['qty']])
                     elif k=='cls' and r['target'] and r['target']!=r['line'] and self.valid_line(r['target']) and can_classify(r['name'],r['line'],r['target']):w.writerow([r['key'],r['name'],r['line'],r['target']])
             self.status.set('Exportado: '+p)
         except OSError as e:messagebox.showerror('Exportar',str(e))
@@ -446,7 +494,9 @@ class Assistant:
         return seq
     def send_inventory(self):
         if self.blocked() or not self.rdp_ready():return
-        ks=self.keys('inv') or list(self.trees['inv'].get_children()); rows=[self.get(k) for k in ks];rows=[r for r in rows if r['qty'] is not None and not r['inv'] and not excluded(r['name'],r['line'])]
+        special=self.zero_mode.get();selected=self.keys('inv')
+        if special and not selected:messagebox.showwarning('Bajas a cero','Selecciona explícitamente las bajas autorizadas que deseas enviar (o usa Seleccionar visibles).');return
+        ks=selected or list(self.trees['inv'].get_children()); rows=[self.get(k) for k in ks];rows=[r for r in rows if inventory_allowed(r,special) and not r['inv']]
         if not rows:messagebox.showinfo('RDP','No hay conteos pendientes en la selección o filtro actual.');return
         win=tk.Toplevel(self.root);win.title('Configurar captura remota');win.geometry('650x490');win.transient(self.root);win.grab_set(); ttk.Label(win,text=f'{len(rows)} filas pendientes de captura (selección/filtro)',font=('Segoe UI',14,'bold'),padding=12).pack(anchor='w')
         values={}; defaults=[('Tras escribir la clave',self.setting('inv_after_key','Enter')),('Tras escribir cantidad',self.setting('inv_after_qty','Enter')),('Pausa entre acciones (segundos)',self.setting('inv_delay','1.5'))]
@@ -464,7 +514,8 @@ class Assistant:
                 if not self.after_key or not self.after_qty:raise ValueError('Las dos secuencias deben contener al menos una tecla.')
             except ValueError as e:messagebox.showerror('Configuración',str(e),parent=win);return
             if n>1 and not messagebox.askyesno('Captura por tanda','¿Ya verificaste con una fila que la secuencia funciona? No se comprueba el contenido de cada celda automáticamente. Revisa todas las filas y detén ante cualquier error.',parent=win):return
-            self.review_each=review.get();self.mode=mode.get();self.save_settings({'inv_after_key':values[defaults[0][0]].get(),'inv_after_qty':values[defaults[1][0]].get(),'inv_delay':str(self.delay),'inv_mode':self.mode});win.destroy();self.job=rows[:n];self.start_remote('inv')
+            if special and not messagebox.askyesno('Enviar bajas a cero',f'Se teclearán {n} bajas NO USAR con cantidad 0. Usa un inventario parcial nuevo, revisa almacén y fecha; no mezcles otros conteos. ¿Enviar?',parent=win,default='no'):return
+            self.inventory_special=special;self.review_each=review.get();self.mode=mode.get();self.save_settings({'inv_after_key':values[defaults[0][0]].get(),'inv_after_qty':values[defaults[1][0]].get(),'inv_delay':str(self.delay),'inv_mode':self.mode});win.destroy();self.job=rows[:n];self.start_remote('inv')
         ttk.Button(win,text='Iniciar cuenta regresiva (6 s)',command=start).pack(pady=7)
     def start_remote(self,kind):
         self.busy=True;self.stop=False;self.kind=kind;self.root.iconify(); self.root.after(6000,self.run_remote)
@@ -476,7 +527,10 @@ class Assistant:
             if self.kind=='inv':
                 sent=0
                 for r in self.job:
-                    current=r['key'];self.check_remote(); self.send_text(current); self.keys_send(self.after_key);self.send_text(str(r['qty']));self.keys_send(self.after_qty)
+                    current=r['key'];live=self.get(current)
+                    if not inventory_allowed(live,getattr(self,'inventory_special',False)) or live['qty']!=r['qty'] or live['name']!=r['name'] or live['line']!=r['line'] or live['inv']:
+                        raise RuntimeError('El conteo o su autorización cambió: '+current)
+                    self.check_remote(); self.send_text(current); self.keys_send(self.after_key);self.send_text(str(r['qty']));self.keys_send(self.after_qty)
                     self.db.execute("UPDATE catalog SET inv='Enviado / revisar' WHERE key=?",(current,));self.log('Teclas enviadas (sin verificar)',current,str(r['qty']));current=None;sent+=1
                     if self.review_each and sent<len(self.job):
                         self.root.deiconify()

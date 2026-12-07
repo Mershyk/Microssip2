@@ -1,0 +1,2 @@
+Clave	Cantidad
+DEMO-003	0
