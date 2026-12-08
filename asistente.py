@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Microsip Assistant V2.3 - local data and monitored RDP batches."""
+"""Microsip Assistant V2.4 - local data and monitored RDP batches."""
 import csv, ctypes, io, os, re, sqlite3, sys, time, unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -162,16 +162,63 @@ def native_arrow(key, user32=None, hold=0.08):
     finally:
         emit(up)
 
+RETIRE_SCHEMA = """CREATE TABLE IF NOT EXISTS retire_log(
+    id INTEGER PRIMARY KEY, ts TEXT DEFAULT (datetime('now','localtime')),
+    old_key TEXT NOT NULL, old_name TEXT NOT NULL, new_key TEXT NOT NULL,
+    new_name TEXT NOT NULL, mode TEXT NOT NULL, number INTEGER NOT NULL,
+    state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')"""
+RETIRE_MODES = ('Nombre y clave','Solo nombre','Solo clave')
+
+def category_prefix(target, lines):
+    # Only abbreviate against a complete, explicitly imported list. Never guess
+    # from the pending batch. Preserve spaces and original spelling.
+    lines=list(lines)
+    if target not in lines:return target
+    for n in range(1,len(target)):
+        candidate=target[:n]
+        if sum(c.isalpha() for c in candidate)<6 or candidate[-1].isspace():continue
+        if [x for x in lines if norm(x).startswith(norm(candidate))]==[target]:return candidate
+    return target
+
+def retire_plan(rows, start, mode, get, history):
+    if mode not in RETIRE_MODES or not 1<=start<=999999999:raise ValueError('Modo o contador inválido (1–999999999).')
+    if not rows or start+len(rows)-1>999999999:raise ValueError('Selección vacía o contador fuera de rango.')
+    reserved_keys={h['new_key'] for h in history if h['mode']!='Solo nombre'}
+    reserved_names={h['new_name'] for h in history if h['mode']!='Solo clave'}
+    pending={h['old_key'] for h in history if h['state'] in ('En curso','F11 enviado / revisar','Interrumpido / revisar')}
+    seen=set();out=[]
+    for i,r in enumerate(rows,start):
+        k=r['key'];name=r['name']
+        if k in seen or k in pending or not excluded(name,r['line']):raise ValueError('Clave duplicada, no autorizada o pendiente de revisión: '+k)
+        seen.add(k)
+        new_key=k if mode=='Solo nombre' else f'{i:09d}'
+        new_name=name if mode=='Solo clave' else f'ZZZ(DESCONTINUADO{i})'
+        if mode!='Solo nombre' and (new_key in reserved_keys or get(new_key)):raise ValueError('Clave local o reservada ya ocupada: '+new_key+'; cambia el contador.')
+        if mode!='Solo clave' and new_name in reserved_names:raise ValueError('Nombre reservado: '+new_name+'; cambia el contador.')
+        if mode!='Solo nombre' and any(h['state']=='Confirmado' and h['mode']!='Solo nombre' and h['new_key']==k for h in history):raise ValueError('Ya tiene una clave sustituta confirmada: '+k)
+        if mode!='Solo clave' and re.fullmatch(r'ZZZ\(DESCONTINUADO\d+\)',name):raise ValueError('Ya tiene un nombre descontinuado: '+k)
+        out.append(dict(key=k,name=name,line=r['line'],new_key=new_key,new_name=new_name,number=i,mode=mode))
+    return out
+
+def retire_sequence(r, save=False):
+    mode=r['mode']
+    if mode not in RETIRE_MODES:raise ValueError('Modo inválido.')
+    seq=[(kind,r[value] if kind=='text' else value) for kind,value in CLASS_SEARCH]+[('hotkey','ctrl+m'),('key','enter')]
+    if mode!='Solo clave':seq.append(('text',r['new_name']))
+    if mode!='Solo nombre':seq += [('key','enter'),('key','right')]+[('key','enter')]*4+[('text',r['new_key']),('key','enter')]
+    if save:seq.append(('key','f11'))
+    return seq
+
 class Assistant:
     def __init__(self, root):
-        self.root=root; root.title('Microsip Assistant | V2.3'); root.geometry('1160x730'); root.minsize(900,600)
+        self.root=root; root.title('Microsip Assistant | V2.4'); root.geometry('1160x730'); root.minsize(900,600)
         existed=DB.exists()
         self.db=sqlite3.connect(DB); self.db.row_factory=sqlite3.Row
         if existed:
             has_settings=self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone()
             migrated=has_settings and self.db.execute("SELECT 1 FROM settings WHERE k='v2_migration'").fetchone()
-            if not (has_settings and self.db.execute("SELECT 1 FROM settings WHERE k='v23_migration'").fetchone()):
-                backup=APP / ('respaldo_antes_V2_3_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.sqlite3')
+            if not (has_settings and self.db.execute("SELECT 1 FROM settings WHERE k='v24_migration'").fetchone()):
+                backup=APP / ('respaldo_antes_V2_4_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.sqlite3')
                 with sqlite3.connect(backup) as dest: self.db.backup(dest)
         self.db.executescript('''CREATE TABLE IF NOT EXISTS catalog(key TEXT PRIMARY KEY,name TEXT NOT NULL DEFAULT '',line TEXT NOT NULL DEFAULT '',qty INTEGER, target TEXT NOT NULL DEFAULT '',inv TEXT NOT NULL DEFAULT '',cls TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY,ts TEXT DEFAULT (datetime('now','localtime')),action TEXT,key TEXT,detail TEXT); CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY,word TEXT,line TEXT); CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);''')
         if not self.db.execute("SELECT 1 FROM settings WHERE k='rules_init'").fetchone():
@@ -179,17 +226,17 @@ class Assistant:
         self.db.execute('CREATE TABLE IF NOT EXISTS lines(name TEXT PRIMARY KEY)')
         if 'zero_ok' not in {r['name'] for r in self.db.execute('PRAGMA table_info(catalog)')}:
             self.db.execute('ALTER TABLE catalog ADD COLUMN zero_ok INTEGER NOT NULL DEFAULT 0')
-        self.db.execute("INSERT OR IGNORE INTO settings VALUES('v2_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v22_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v23_migration','1')"); self.db.commit()
+        self.db.execute("INSERT OR IGNORE INTO settings VALUES('v2_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v22_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v23_migration','1')"); self.db.execute("INSERT OR IGNORE INTO settings VALUES('v24_migration','1')"); self.db.execute(RETIRE_SCHEMA); self.db.commit()
         self.busy=False; self.stop=False; self.job=None; self.pending=None; self.only_pending={}
         self.style=ttk.Style(); self.style.theme_use('clam'); self.style.configure('Treeview',rowheight=26); self.style.configure('TButton',padding=5); self.style.configure('Header.TLabel',font=('Segoe UI',19,'bold')); self.style.configure('Hint.TLabel',foreground='#475569')
-        head=ttk.Frame(root,padding=(18,13)); head.pack(fill='x'); ttk.Label(head,text='Microsip Assistant',style='Header.TLabel').pack(side='left'); ttk.Label(head,text='V2.3  •  Inventario parcial  •  RDP vigilado',style='Hint.TLabel').pack(side='right')
+        head=ttk.Frame(root,padding=(18,13)); head.pack(fill='x'); ttk.Label(head,text='Microsip Assistant',style='Header.TLabel').pack(side='left'); ttk.Label(head,text='V2.4  •  Inventario parcial  •  RDP vigilado',style='Hint.TLabel').pack(side='right')
         self.stats=tk.StringVar(); ttk.Label(root,textvariable=self.stats,padding=(18,3)).pack(anchor='w')
         self.tabs=ttk.Notebook(root); self.tabs.pack(fill='both',expand=True,padx=14,pady=8)
         self.frames={}
-        for k,label in [('cat','Catálogo'),('inv','Inventario físico'),('cls','Clasificar artículos'),('log','Historial')]:
+        for k,label in [('cat','Catálogo'),('inv','Inventario físico'),('cls','Clasificar artículos'),('ret','Descontinuar'),('log','Historial')]:
             f=ttk.Frame(self.tabs,padding=10); self.tabs.add(f,text=label); self.frames[k]=f
         self.filters={}; self.trees={}; self.counters={}
-        self.build_catalog(); self.build_inventory(); self.build_class(); self.build_log()
+        self.build_catalog(); self.build_inventory(); self.build_class(); self.build_retire(); self.build_log()
         self.status=tk.StringVar(value='Listo. Importa un catálogo o agrega claves manualmente.')
         ttk.Label(root,textvariable=self.status,padding=(18,8),wraplength=1000).pack(fill='x')
         root.protocol('WM_DELETE_WINDOW',self.close); self.refresh()
@@ -232,6 +279,147 @@ class Assistant:
         b=self.bar(f); self.button(b,'Reclasificar en RDP (guiado)',self.classify); self.button(b,'Reclasificar por tandas',self.batch_classify); self.button(b,'Confirmar guardado manual',self.confirm_class); self.button(b,'Confirmar tanda revisada',self.confirm_batch_saved); self.button(b,'Seleccionar visibles',lambda:self.trees['cls'].selection_set(self.trees['cls'].get_children())); self.search('cls',f)
         self.tree('cls',f,[('key','Clave',135),('name','Nombre',350),('line','Línea actual',175),('target','Línea propuesta',175),('state','Estado',150)])
         self.trees['cls'].bind('<Double-1>',lambda _:self.set_target()); ttk.Label(f,text='Las sugerencias son locales. Confirma los nombres exactos de las líneas y guarda cada artículo en Microsip.').pack(anchor='w')
+    def build_retire(self):
+        f=self.frames['ret'];b=self.bar(f)
+        self.button(b,'Seleccionar visibles',lambda:self.trees['ret'].selection_set(self.trees['ret'].get_children()))
+        self.button(b,'Seleccionar desde TXT',self.retire_import)
+        self.button(b,'Preparar cambios RDP',self.retire_dialog)
+        b=self.bar(f);self.button(b,'Confirmar cambios revisados',self.retire_confirm);self.button(b,'Liberar tras descartar',self.retire_release);self.button(b,'Exportar historial de cambios',self.retire_export)
+        self.search('ret',f)
+        self.tree('ret',f,[('key','Clave original / actual',150),('name','Nombre actual',330),('line','Línea',180),('state','Último cambio',250)])
+        ttk.Label(f,text='Solo NO USAR / DESCONTINUADOS. Primero guarda el inventario en cero en Microsip. Prueba con 1 ficha sin F11. Revisa antes de confirmar. No elimina artículos ni modifica existencias.',wraplength=1040).pack(anchor='w')
+    def refresh_retire(self,t,rows,old):
+        q=norm(self.filters['ret'].get());states={}
+        for h in self.db.execute('SELECT * FROM retire_log ORDER BY id'):
+            states[h['old_key']]=h['state']+' · '+h['new_key']
+            if h['state']=='Confirmado':states[h['new_key']]=h['state']+' · '+h['new_key']
+        for r in rows:
+            if not excluded(r['name'],r['line']) or q not in norm(r['key']+' '+r['name']+' '+r['line']):continue
+            t.insert('','end',iid=r['key'],values=(r['key'],r['name'],r['line'],states.get(r['key'],'Pendiente')))
+        keep=[k for k in old if t.exists(k)]
+        if keep:t.selection_set(keep)
+    def retire_import(self):
+        if self.blocked():return
+        path=filedialog.askopenfilename(filetypes=[('TXT/CSV/TSV','*.txt *.csv *.tsv')])
+        if not path:return
+        try:
+            rows=parse_rows(decode_file(path));header=[norm(c.strip()) for c in rows[0]]
+            col=header.index('CLAVE') if 'CLAVE' in header else 0
+            if 'CLAVE' in header:rows=rows[1:]
+            keys=[r[col].strip() for r in rows]
+            if not keys or len(set(keys))!=len(keys):raise ValueError('Archivo vacío o claves duplicadas.')
+            bad=[k for k in keys if not self.get(k) or not excluded(self.get(k)['name'],self.get(k)['line'])]
+            if bad:raise ValueError('Claves no encontradas o no NO USAR: '+', '.join(bad[:15]))
+            self.filters['ret'].set('');self.trees['ret'].selection_set(keys)
+            self.status.set(f'{len(keys)} artículos NO USAR seleccionados; no se envió nada a Microsip.')
+        except Exception as e:messagebox.showerror('Seleccionar TXT',str(e))
+    def retire_dialog(self):
+        if self.blocked() or not self.rdp_ready():return
+        ks=self.keys('ret')
+        if not ks:messagebox.showwarning('Descontinuar','Selecciona explícitamente los artículos.');return
+        rows=[dict(self.get(k)) for k in ks]
+        win=tk.Toplevel(self.root);win.title('Descontinuar artículos V2.4');win.geometry('790x660');win.transient(self.root);win.grab_set()
+        ttk.Label(win,text=f'{len(rows)} artículos seleccionados',font=('Segoe UI',15,'bold'),padding=12).pack(anchor='w')
+        mode=tk.StringVar(value=RETIRE_MODES[0]);ttk.Combobox(win,textvariable=mode,values=RETIRE_MODES,state='readonly',width=26).pack(anchor='w',padx=15)
+        number=tk.StringVar(value=self.setting('retire_next','1'));delay=tk.StringVar(value=self.setting('retire_delay','0.30'));limit=tk.StringVar(value='1')
+        for label,var in [('Numeración inicial (nombre y clave)',number),('Pausa entre acciones (0.05–10 s)',delay),('Artículos por tanda (0 = todos)',limit)]:
+            b=self.bar(win);ttk.Label(b,text=label,width=40).pack(side='left',padx=10);ttk.Entry(b,textvariable=var,width=18).pack(side='left')
+        entry=tk.StringVar(value='Teclear');ttk.Combobox(win,textvariable=entry,values=['Teclear','Pegar (Ctrl+V)'],state='readonly').pack(anchor='w',padx=15,pady=5)
+        save=tk.BooleanVar(value=False);ttk.Checkbutton(win,text='Guardar con F11 (desmarcado = prueba de una ficha SIN guardar)',variable=save).pack(anchor='w',padx=15)
+        preview=tk.Text(win,height=9,wrap='word');preview.pack(fill='both',expand=True,padx=15,pady=8);preview.configure(state='disabled')
+        def plan():
+            n=quantity(limit.get()) or len(rows);d=float(delay.get())
+            if not .05<=d<=10 or not 1<=n<=len(rows):raise ValueError('Pausa o tamaño de tanda fuera de rango.')
+            history=list(self.db.execute('SELECT * FROM retire_log'))
+            chosen=retire_plan(rows[:n if save.get() else 1],quantity(number.get()),mode.get(),self.get,history)
+            if entry.get()=='Teclear' and any(not re.fullmatch(r'[\x20-\x7e]+',v) for r in chosen for k,v in retire_sequence(r) if k=='text'):raise ValueError('Usa Pegar para caracteres no ASCII.')
+            return chosen,d
+        def update(*_):
+            try:
+                chosen,_=plan();txt='\n'.join(f'{r["key"]} → {r["new_key"]} | {r["new_name"]}' for r in chosen[:25]);txt+=f'\nTotal de esta tanda: {len(chosen)}'
+            except Exception as e:txt=str(e)
+            preview.configure(state='normal');preview.delete('1.0','end');preview.insert('1.0',txt);preview.configure(state='disabled')
+        for v in (number,delay,limit,mode,save,entry):v.trace_add('write',update)
+        update()
+        ttk.Label(win,text='Desde el catálogo de Artículos, sin fichas abiertas. Escape o esquina superior izquierda detienen el envío. El foco interno y el guardado no se verifican automáticamente. No reintentes una ficha interrumpida sin revisarla.',wraplength=730,padding=8).pack(anchor='w')
+        def start():
+            try:chosen,d=plan()
+            except Exception as e:messagebox.showerror('Configuración',str(e),parent=win);return
+            real=save.get()
+            if real and not messagebox.askyesno('Guardado real',f'Se enviará F11 a {len(chosen)} artículos. ¿Ya comprobaste la secuencia con un artículo, verificaste las existencias en cero y estás autorizado a cambiar nombre/clave? Los resultados se revisan después.',default='no',parent=win):return
+            if not messagebox.askyesno('Iniciar','Vuelve a RDP durante los 6 segundos de inicio. '+('Se guardará con F11.' if real else 'Prueba sin F11: descarta la ficha al terminar.'),default='no',parent=win):return
+            self.retire_rows=chosen;self.retire_save=real;self.delay=d;self.mode=entry.get();self.save_settings({'retire_delay':str(d)});self.busy=True;self.stop=False;win.destroy();self.root.iconify();self.root.after(6000,self.run_retire)
+        ttk.Button(win,text='Iniciar cuenta regresiva (6 s)',command=start).pack(pady=8)
+    def run_retire(self):
+        sent=0;current=None;self.retire_running=True
+        try:
+            self.remote=self.remote_window()
+            if not self.remote:raise RuntimeError('No se detectó RDP activo.')
+            for r in self.retire_rows:
+                self.check_remote();live=self.get(r['key'])
+                if not live or live['name']!=r['name'] or live['line']!=r['line'] or not excluded(live['name'],live['line']):raise RuntimeError('Artículo cambiado: '+r['key'])
+                if self.retire_save:
+                    # Persist before sending any key; a crash leaves a reviewable record.
+                    with self.db:
+                        cur=self.db.execute('INSERT INTO retire_log(old_key,old_name,new_key,new_name,mode,number,state) VALUES(?,?,?,?,?,?,?)',(r['key'],r['name'],r['new_key'],r['new_name'],r['mode'],r['number'],'En curso'))
+                        current=cur.lastrowid
+                        nextnum=max(int(self.setting('retire_next','1')),r['number']+1)
+                        self.db.execute("INSERT OR REPLACE INTO settings VALUES('retire_next',?)",(str(nextnum),))
+                for kind,v in retire_sequence(r,self.retire_save):
+                    self.check_remote()
+                    if kind=='text':self.send_text(v)
+                    elif kind=='key':self.keys_send([v])
+                    else:self.pga.hotkey(*v.split('+'));self.remote_pause(self.delay)
+                if self.retire_save:
+                    with self.db:self.db.execute("UPDATE retire_log SET state='F11 enviado / revisar' WHERE id=?",(current,))
+                    current=None;sent+=1;self.remote_pause(max(1.0,self.delay))
+                else:sent+=1
+            msg=f'F11 enviado en {sent} ficha(s). Verifica en Microsip y confirma los cambios revisados; el catálogo local no se modificó.' if self.retire_save else 'Prueba terminada sin F11. Comprueba el nombre, la clave y el foco; descarta la edición en Microsip.'
+        except Exception as e:
+            if current is not None:
+                with self.db:self.db.execute("UPDATE retire_log SET state='Interrumpido / revisar',detail=? WHERE id=?",(str(e),current))
+            msg=f'Detenido: {e}. Fichas completas enviadas: {sent}. Revisa la ficha actual antes de reintentar.'
+        finally:
+            self.retire_running=False;self.busy=False;self.root.deiconify();self.refresh();self.status.set(msg);messagebox.showinfo('Descontinuar',msg)
+    def retire_pending(self):
+        ks=self.keys('ret');out=[]
+        for k in ks:
+            h=self.db.execute("SELECT * FROM retire_log WHERE old_key=? AND state IN ('En curso','F11 enviado / revisar','Interrumpido / revisar') ORDER BY id DESC LIMIT 1",(k,)).fetchone()
+            if h:out.append(h)
+        return out
+    def retire_confirm(self):
+        if self.blocked():return
+        rows=self.retire_pending()
+        if not rows:messagebox.showinfo('Confirmar','Selecciona las fichas pendientes de revisión.');return
+        if not messagebox.askyesno('Confirmar cambios revisados',f'¿Verificaste las {len(rows)} fichas en Microsip, incluidos nombre, nueva clave de búsqueda y que la clave antigua ya no identifica el artículo (cuando se cambió la clave)? Se actualizará únicamente el catálogo local. Si solo cambió una clave alterna y la original sigue vigente, no confirmes.',default='no'):return
+        try:
+            with self.db:
+                for h in rows:
+                    r=self.get(h['old_key'])
+                    if not r or r['name']!=h['old_name']:raise ValueError('Catálogo local cambió: '+h['old_key'])
+                    if h['new_key']!=h['old_key'] and self.get(h['new_key']):raise ValueError('Nueva clave ya existe localmente: '+h['new_key'])
+                    self.db.execute("UPDATE catalog SET key=?,name=? WHERE key=?",(h['new_key'],h['new_name'],h['old_key']))
+                    self.db.execute("UPDATE retire_log SET state='Confirmado' WHERE id=?",(h['id'],))
+                    self.db.execute('INSERT INTO log(action,key,detail) VALUES(?,?,?)',('Descontinuación confirmada',h['old_key'],h['new_key']+' | '+h['new_name']))
+            self.refresh();self.status.set(f'{len(rows)} cambios confirmados localmente.')
+        except Exception as e:messagebox.showerror('Confirmar',str(e))
+    def retire_release(self):
+        if self.blocked():return
+        rows=self.retire_pending()
+        if not rows:return
+        if not messagebox.askyesno('Liberar',f'¿Comprobaste que ninguna de las {len(rows)} fichas seleccionadas conservó cambios y que la edición fue descartada? Se liberarán para una nueva tanda; los números ya reservados no se reutilizan.',default='no'):return
+        with self.db:self.db.executemany("UPDATE retire_log SET state='Descartado / sin cambios' WHERE id=?",[(h['id'],) for h in rows])
+        self.refresh()
+    def retire_export(self):
+        if self.blocked():return
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='Historial_descontinuados.txt',filetypes=[('TXT tabulado','*.txt')])
+        if not p:return
+        try:
+            with open(p,'w',encoding='utf-8-sig',newline='') as f:
+                w=csv.writer(f,delimiter='\t');w.writerow(['Fecha','Clave original','Nombre original','Nueva clave','Nuevo nombre','Modo','Número','Estado','Detalle'])
+                w.writerows(tuple(h[k] for k in ('ts','old_key','old_name','new_key','new_name','mode','number','state','detail')) for h in self.db.execute('SELECT * FROM retire_log ORDER BY id'))
+            self.status.set('Historial exportado: '+p)
+        except Exception as e:messagebox.showerror('Exportar',str(e))
     def build_log(self):
         f=self.frames['log']; b=self.bar(f); self.button(b,'Actualizar',self.refresh); self.button(b,'Abrir carpeta de datos',lambda:os.startfile(APP) if sys.platform=='win32' else messagebox.showinfo('Datos',str(APP))); self.tree('log',f,[('ts','Fecha y hora',155),('action','Operación',180),('key','Clave',150),('name','Detalle',500)])
     def refresh(self,k=None):
@@ -242,6 +430,8 @@ class Assistant:
             if tab=='log':
                 for r in self.db.execute('SELECT * FROM log ORDER BY id DESC LIMIT 3000'): t.insert('','end',values=(r['ts'],r['action'],r['key'],r['detail']))
                 continue
+            if tab=='ret':
+                self.refresh_retire(t,rows,old);continue
             q=norm(self.filters[tab].get())
             for r in rows:
                 bad=excluded(r['name'],r['line']); tag='excluded' if bad else ''
@@ -478,7 +668,7 @@ class Assistant:
             self.check_remote()
             if k in ARROW_SCANS: native_arrow(k)
             else: self.pga.press(k)
-            self.remote_pause(self.delay) if getattr(self,'batch_auto_authorized',False) else time.sleep(self.delay)
+            self.remote_pause(self.delay) if (getattr(self,'batch_auto_authorized',False) or getattr(self,'retire_running',False)) else time.sleep(self.delay)
     def send_text(self,text):
         self.check_remote()
         if self.mode=='Pegar (Ctrl+V)':
@@ -486,8 +676,10 @@ class Assistant:
         else:
             if not re.fullmatch(r'[\x20-\x7e]+',text):raise RuntimeError('Hay caracteres no ASCII; utiliza el modo pegar.')
             for char in text:
-                self.check_remote();self.pga.write(char);time.sleep(.04)
-        self.remote_pause(self.delay) if getattr(self,'batch_auto_authorized',False) else time.sleep(self.delay)
+                self.check_remote()
+                if self.delay<.5:self.pga.write(char,_pause=False);time.sleep(.06)
+                else:self.pga.write(char);time.sleep(.04)
+        self.remote_pause(self.delay) if (getattr(self,'batch_auto_authorized',False) or getattr(self,'retire_running',False)) else time.sleep(self.delay)
     def parse_seq(self,s):
         seq=[x.strip().lower() for x in s.split(',') if x.strip()]
         if any(x not in ('tab','enter','right','left','up','down','f2') for x in seq) or len(seq)>8:raise ValueError('Secuencia inválida. Usa Tab, Enter, flechas o F2, separadas por coma.')
@@ -499,7 +691,7 @@ class Assistant:
         ks=selected or list(self.trees['inv'].get_children()); rows=[self.get(k) for k in ks];rows=[r for r in rows if inventory_allowed(r,special) and not r['inv']]
         if not rows:messagebox.showinfo('RDP','No hay conteos pendientes en la selección o filtro actual.');return
         win=tk.Toplevel(self.root);win.title('Configurar captura remota');win.geometry('650x490');win.transient(self.root);win.grab_set(); ttk.Label(win,text=f'{len(rows)} filas pendientes de captura (selección/filtro)',font=('Segoe UI',14,'bold'),padding=12).pack(anchor='w')
-        values={}; defaults=[('Tras escribir la clave',self.setting('inv_after_key','Enter')),('Tras escribir cantidad',self.setting('inv_after_qty','Enter')),('Pausa entre acciones (segundos)',self.setting('inv_delay','1.5'))]
+        values={}; defaults=[('Tras escribir la clave',self.setting('inv_after_key','Enter')),('Tras escribir cantidad',self.setting('inv_after_qty','Enter')),('Pausa entre acciones (segundos)',self.setting('inv_delay','0.30'))]
         for label,default in defaults:
             b=ttk.Frame(win,padding=5);b.pack(fill='x');ttk.Label(b,text=label,width=32).pack(side='left');v=tk.StringVar(value=default);ttk.Entry(b,textvariable=v).pack(side='left',fill='x',expand=True);values[label]=v
         mode=tk.StringVar(value=self.setting('inv_mode','Teclear')); ttk.Combobox(win,textvariable=mode,values=['Teclear','Pegar (Ctrl+V)'],state='readonly').pack(pady=6)
@@ -510,7 +702,7 @@ class Assistant:
             try:
                 self.after_key=self.parse_seq(values[defaults[0][0]].get());self.after_qty=self.parse_seq(values[defaults[1][0]].get());self.delay=float(values[defaults[2][0]].get());n=quantity(limit.get())
                 if n==0:n=len(rows)
-                if not .2<=self.delay<=10 or not 1<=n<=len(rows):raise ValueError('Pausa 0.2–10 segundos y tanda de 0 (todas) o 1 hasta el total pendiente.')
+                if not .05<=self.delay<=10 or not 1<=n<=len(rows):raise ValueError('Pausa 0.05–10 segundos y tanda de 0 (todas) o 1 hasta el total pendiente.')
                 if not self.after_key or not self.after_qty:raise ValueError('Las dos secuencias deben contener al menos una tecla.')
             except ValueError as e:messagebox.showerror('Configuración',str(e),parent=win);return
             if n>1 and not messagebox.askyesno('Captura por tanda','¿Ya verificaste con una fila que la secuencia funciona? No se comprueba el contenido de cada celda automáticamente. Revisa todas las filas y detén ante cualquier error.',parent=win):return
@@ -557,7 +749,7 @@ class Assistant:
         rows=[dict(self.get(k)) for k in ks]
         rows=[r for r in rows if r['target'] and r['target']!=r['line'] and self.valid_line(r['target']) and can_classify(r['name'],r['line'],r['target']) and not r['cls'].startswith(('V2.1 /','V2.1.1 /','V2.1.2 /','V2.1.3 /','V2.2 /'))]
         if not rows:messagebox.showinfo('Tandas','No hay propuestas nuevas en la selección/filtro. Si hay una operación V2.1 pendiente de revisión, comprueba Microsip y confirma manualmente o vuelve a asignar la propuesta tras descartar los cambios.');return
-        win=tk.Toplevel(self.root);win.title('Reclasificación por tandas V2.2');win.geometry('790x710');win.transient(self.root);win.grab_set()
+        win=tk.Toplevel(self.root);win.title('Reclasificación por tandas V2.2');win.geometry('820x790');win.transient(self.root);win.grab_set()
         ttk.Label(win,text=f'{len(rows)} propuestas disponibles',font=('Segoe UI',15,'bold'),padding=12).pack(anchor='w')
         ttk.Label(win,text='F3 → clave → Enter × 3 → Ctrl+M → navegación configurable → línea → Enter. Las pruebas continuas no cambian de ventana durante la secuencia ni envían F11.',wraplength=690,padding=10).pack(anchor='w')
         mode=tk.StringVar(value='Navegacion');ttk.Radiobutton(win,text='Prueba continua sin guardar (1 artículo, sin confirmaciones intermedias)',variable=mode,value='Continua').pack(anchor='w',padx=15)
@@ -566,26 +758,33 @@ class Assistant:
         ttk.Radiobutton(win,text='Supervisado (aprobar cada clave, línea y guardado)',variable=mode,value='Supervisado').pack(anchor='w',padx=15)
         ttk.Radiobutton(win,text='Automático vigilado (F11 real, sin confirmaciones intermedias)',variable=mode,value='Automatico').pack(anchor='w',padx=15)
         ttk.Label(win,text='Automático: selecciona explícitamente las claves. Requiere haber probado F11 y el regreso al catálogo. No detecta errores dentro de RDP ni confirma el guardado.',wraplength=690,padding=8).pack(anchor='w')
-        delay=tk.StringVar(value=self.setting('batch_delay','1.5'));limit=tk.StringVar(value='1');entrymode=tk.StringVar(value=self.setting('batch_text_mode','Teclear'));nav=tk.StringVar(value=self.setting('batch_nav','Enter,Enter,Down'))
-        for label,var in [('Pausa entre acciones (0.5–10 s)',delay),('Artículos por tanda (0 = todos)',limit),('Navegación después de Ctrl+M',nav)]:
+        delay=tk.StringVar(value=self.setting('batch_delay','0.30'));limit=tk.StringVar(value='1');entrymode=tk.StringVar(value=self.setting('batch_text_mode','Teclear'));nav=tk.StringVar(value=self.setting('batch_nav','Enter,Enter,Down'))
+        for label,var in [('Pausa entre acciones (0.05–10 s)',delay),('Artículos por tanda (0 = todos)',limit),('Navegación después de Ctrl+M',nav)]:
             b=self.bar(win);ttk.Label(b,text=label,width=36).pack(side='left',padx=10);ttk.Entry(b,textvariable=var,width=30).pack(side='left')
         ttk.Label(win,text='Flechas nativas de Windows (códigos extendidos). Ejemplo: Enter,Enter,Down. Vacío = posicionamiento manual solo en modo guiado/supervisado. Las pruebas continuas requieren una secuencia de navegación.',wraplength=690,padding=6).pack(anchor='w')
         ttk.Combobox(win,textvariable=entrymode,values=['Teclear','Pegar (Ctrl+V)'],state='readonly').pack(pady=6)
+        prefix=tk.BooleanVar(value=False);ttk.Checkbutton(win,text='Abreviar línea (mínimo 6 letras; requiere lista real completa y prueba)',variable=prefix).pack(anchor='w',padx=15)
+        ttk.Label(win,text='Solo en automático o prueba continua. Si no hay lista real importada, se escribirá la línea completa.',wraplength=690).pack(anchor='w',padx=15)
         ttk.Label(win,text='Inicia desde el catálogo de Artículos en RDP, sin fichas abiertas. En modo continuo tendrás 6 segundos al inicio; en los modos guiados, antes de cada etapa. Si aparece un error, no continúes. Esc o esquina superior izquierda detienen la ejecución; F12 nunca se envía.',wraplength=690,padding=10).pack(anchor='w')
         def start():
             try:
                 d=float(delay.get());n=quantity(limit.get());n=n or len(rows);nav_keys=class_nav_keys(nav.get())
-                if not .5<=d<=10 or not 1<=n<=len(rows):raise ValueError('Pausa o tamaño de tanda fuera del rango.')
+                if not .05<=d<=10 or not 1<=n<=len(rows):raise ValueError('Pausa o tamaño de tanda fuera del rango.')
                 supervised=mode.get()=='Supervisado'
                 automatic=mode.get()=='Automatico'
                 if automatic and not selected:raise ValueError('Selecciona explícitamente los artículos para la tanda automática.')
                 stage={'Continua':'continuous','Navegacion':'navigation_only'}.get(mode.get(),'automatic' if automatic else 'search')
                 if stage!='search' and not nav_keys:raise ValueError('Configura las teclas de navegación para la prueba continua.')
                 chosen=rows[:n if supervised or automatic else 1]
+                if prefix.get() and stage in ('automatic','continuous'):
+                    known=[v[0] for v in self.db.execute('SELECT name FROM lines')]
+                    chosen=[dict(r, target_text=category_prefix(r['target'],known)) for r in chosen]
                 if entrymode.get()=='Teclear' and any(not re.fullmatch(r'[\x20-\x7e]+',r[f]) for r in chosen for f in ('key','target')):raise ValueError('Selecciona Pegar para claves o líneas con caracteres no ASCII.')
             except ValueError as e:messagebox.showerror('Configuración',str(e),parent=win);return
             warning=f'{len(chosen)} artículo(s). Verifica que estás autorizado y que el catálogo está abierto. No se verifican automáticamente los diálogos internos de Microsip.'
             if stage not in ('search','automatic'):warning+=f'\n\nPrueba continua: {chosen[0]["key"]}. No se enviará F11 ni F12. Si el foco es incorrecto, el texto puede entrar en otro campo. Usa una ficha de prueba y descarta los cambios sin guardar. Escape o la esquina superior izquierda detienen el envío.'
+            if prefix.get() and stage in ('automatic','continuous'):
+                warning+='\n\nTexto de selección (verifica que la lista de líneas importada esté completa):\n'+'\n'.join(f'{t} → {v}' for t,v in dict((r['target'],r.get('target_text',r['target'])) for r in chosen).items())[:1000]
             if automatic:
                 warning+='\n\nGUARDADO REAL: F11 se enviará en cada ficha sin nuevas confirmaciones. Debes vigilar la sesión y detener ante cualquier error. No se reconoce el contenido interno de Microsip. Comienza con 1 y revisa el resultado. Los guardados quedan pendientes de verificar en la app.\n\n'+ '\n'.join(f'{r["key"]} → {r["target"]}' for r in chosen[:8])
                 if len(chosen)>8:warning+=f'\n… y {len(chosen)-8} más.'
@@ -609,7 +808,7 @@ class Assistant:
             hwnd=self.remote_window()
             if not hwnd or (self.batch_hwnd is not None and hwnd!=self.batch_hwnd):raise RuntimeError('No se detectó la misma ventana RDP activa.')
             self.batch_hwnd=hwnd;self.remote=hwnd
-            seq=class_sequence(stage,r,self.batch_supervised,self.batch_approved,self.batch_nav,self.batch_focus_approved)
+            seq=class_sequence(stage,dict(r,target=r.get('target_text',r['target'])) if stage=='continuous' else r,self.batch_supervised,self.batch_approved,self.batch_nav,self.batch_focus_approved)
             self.batch_focus_approved=False
             self.batch_state(r,'Revisar',f'Inicio etapa {stage}; destino {r["target"]}')
             for kind,value in seq:
@@ -662,7 +861,7 @@ class Assistant:
                 if not live or live['target']!=r['target'] or live['name']!=r['name'] or live['line']!=r['line'] or not self.valid_line(r['target']) or not can_classify(live['name'],live['line'],r['target']) or live['cls'].startswith(('V2.1 /','V2.1.1 /','V2.1.2 /','V2.1.3 /','V2.2 /')):
                     raise RuntimeError('Propuesta ya no válida o pendiente de revisión: '+r['key'])
                 current=r
-                seq=automatic_sequence(r,self.batch_nav,authorized=self.batch_auto_authorized)
+                seq=automatic_sequence(dict(r,target=r.get('target_text',r['target'])),self.batch_nav,authorized=self.batch_auto_authorized)
                 self.batch_state(r,'Automático en curso / revisar',r['target'])
                 for kind,value in seq:
                     self.check_remote()

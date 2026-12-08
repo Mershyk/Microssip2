@@ -1,0 +1,8 @@
+Microsip Assistant V2.4
+- Pausas de 0.05 a 10 s; recomendación inicial 0.30 s.
+- Tecleo más rápido bajo 0.50 s; conserva modo anterior a 0.50 s.
+- Prefijos opcionales de categoría, mínimo seis letras, solo con lista real importada.
+- Nueva pestaña Descontinuar: nombre, clave, o ambos, numeración de nueve dígitos.
+- Vista previa, prueba sin F11, guardado vigilado, historial y confirmación local.
+- Migración con respaldo y mismo identificador de instalación.
+- No se ha ejecutado en RDP real ni compilado el EXE en Windows.

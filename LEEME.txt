@@ -1,4 +1,4 @@
-MICROSIP ASSISTANT V2.3 — Windows / Escritorio Remoto
+MICROSIP ASSISTANT V2.4 — Windows / Escritorio Remoto
 ==================================================
 Proyecto del instalador, NO contiene el Setup.exe compilado. Compila mediante
 GitHub Actions (GENERAR_INSTALADOR.txt); no necesitas Python en tu PC.
@@ -164,3 +164,40 @@ los conteos anteriores: esa acción borra todos los conteos locales.
 La V2.3 conserva la clasificación automática vigilada y sus estados V2.2.
 Se añade una columna de autorización a SQLite; se crea respaldo antes de migrar.
 No hay verificación visual de errores RDP ni instalador compilado en este ZIP.
+
+V2.4 — OPTIMIZACIÓN Y DESCONTINUAR
+Conserva las funciones anteriores. Las pausas de inventario y reclasificación
+admiten 0.05–10 s; recomendamos 0.30 s inicialmente. A partir de 0.50 s se
+mantiene el tecleo anterior; por debajo se evita la pausa global de PyAutoGUI
+por cada carácter (intervalo 0.06 s). Mantiene espera de regreso al catálogo.
+Los tiempos guardados de V2.3 no se cambian automáticamente.
+Abreviar línea es opcional (desactivado por defecto): importa primero la lista
+COMPLETA de líneas reales en Catálogo > Importar líneas reales. Usa un prefijo
+con al menos seis letras (sin contar espacios), alargado hasta distinguirlo.
+Sin lista o sin coincidencia única se usa el nombre completo. Prueba que el
+selector de Microsip interpreta correctamente el prefijo antes de guardar.
+
+Descontinuar: selecciona NO USAR de la pestaña nueva, o carga un TXT con
+columna Clave. Se pueden elegir Nombre y clave, Solo nombre o Solo clave.
+Selecciona contador inicial (1 por defecto; continúa tras cada envío real).
+El modo combinado usa ZZZ(DESCONTINUADO1) y 000000001, etc. Los ceros se
+conservan. Vista previa antes del envío. No se elimina la ficha ni el historial
+remoto ni se cambia el inventario. Verifica que las existencias estén en cero.
+Secuencia combinada: F3, clave original, Enter x3, Ctrl+M, Enter, nuevo nombre,
+Enter, Derecha, Enter x4, nueva clave, Enter, F11. Solo nombre omite el tramo de
+la clave; solo clave omite escribir nombre. Sin Ctrl+A, el campo está seleccionado.
+Prueba inicial: desmarca Guardar con F11, selecciona UNA ficha, vuelve al RDP,
+verifica campos y descarta la edición. Solo después prueba guardar una ficha.
+La secuencia combinada no ha sido validada en Microsip real por el desarrollador.
+No se reconoce el contenido de las ventanas remotas. Escape o esquina superior
+izquierda detienen. Si falla, revisa la ficha antes de volver a enviar.
+El historial persistente registra clave/nombre originales, nuevos y estado antes
+ de enviar teclas reales. Los números ya reservados no se reutilizan, incluso si
+se interrumpe. Si se descartaron los cambios remotos, usa Liberar tras descartar.
+Confirmar cambios revisados actualiza SOLO el catálogo local, después de comprobar
+que la clave nueva identifica el artículo y la antigua ya no lo identifica.
+Si la clave modificada era alterna y la antigua sigue vigente, no confirmes la
+sustitución local hasta verificar cuál es la clave principal. No elimina artículos.
+Exportar historial de cambios permite conservar la correspondencia en TXT.
+Para volver a la velocidad de V2.3 usa 0.50 s y desmarca Abreviar línea.
+No contiene ejecutable compilado. Genera el instalador con GitHub Actions.
